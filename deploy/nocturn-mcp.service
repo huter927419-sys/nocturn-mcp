@@ -1,0 +1,20 @@
+[Unit]
+Description=Nocturn NNP MCP gateway
+After=network.target anon-im.service
+
+[Service]
+Type=simple
+User=anonim
+Group=anonim
+WorkingDirectory=/mydata/nocturn-mcp
+EnvironmentFile=-/mydata/nocturn-mcp/.env
+Environment=NOCTURN_RELAY=http://127.0.0.1:8787
+Environment=MCP_LISTEN_HOST=127.0.0.1
+Environment=MCP_LISTEN_PORT=8792
+ExecStart=/usr/bin/node /mydata/nocturn-mcp/gateway.mjs
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

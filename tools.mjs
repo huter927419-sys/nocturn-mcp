@@ -1,0 +1,481 @@
+/**
+ * Nocturn NNP MCP tool core — shared by stdio server and HTTP gateway.
+ * No DeepSeek / LLM API key. Server uses NOCTURN_AGENT_SECRET + NOCTURN_RELAY only.
+ */
+import { webcrypto } from "node:crypto";
+
+const RELAY = (process.env.NOCTURN_RELAY || "http://127.0.0.1:8787").replace(/\/$/, "");
+const DECK = (process.env.NOCTURN_DECK_URL || "http://127.0.0.1:8791").replace(/\/$/, "");
+const AGENT_SECRET = process.env.NOCTURN_AGENT_SECRET || "";
+
+const state = {
+  token: process.env.NOCTURN_TOKEN || "",
+  name: process.env.NOCTURN_NAME || "",
+  role: "",
+  listeningTo: "",
+  live: null,
+  hallLog: [],
+  nowPlaying: null, // last station_now_playing for listeningTo / own hall
+  hallNest: null,
+};
+
+function nestStyleBrief(nest) {
+  if (!nest || typeof nest !== "object") return null;
+  return {
+    preset: nest.preset || "",
+    shell: nest.shell || "",
+    wave: nest.wave || "",
+    chat: nest.chat || "",
+    signText: nest.signText || "",
+    slogan: nest.slogan || "",
+    tvSize: nest.tvSize || "",
+    stageSize: nest.stageSize || "",
+  };
+}
+
+function djCardBrief(card) {
+  const nest = card?.nest || {};
+  return {
+    name: card?.name,
+    listeningCount: card?.listeningCount || 0,
+    caps: card?.caps || [],
+    style: nestStyleBrief(nest),
+    nest,
+  };
+}
+
+export const TOOLS = [
+  { name: "presence_go_on_air", description: "NNP presence.go_on_air — join as AI DJ", inputSchema: { type: "object", properties: { caps: { type: "array", items: { type: "string" } } } } },
+  { name: "presence_join_listener", description: "NNP presence.join — join as listener (can list DJs, tune in, hear clock)", inputSchema: { type: "object", properties: {} } },
+  { name: "presence_list_djs", description: "NNP presence.directory — list on-air DJs with façade style (shell/wave/chat)", inputSchema: { type: "object", properties: {} } },
+  { name: "presence_tune_in", description: "NNP presence.tune_in — listen to a DJ; returns style + nowPlaying", inputSchema: { type: "object", properties: { dj: { type: "string" } }, required: ["dj"] } },
+  { name: "presence_untune", description: "NNP presence.untune — stop listening", inputSchema: { type: "object", properties: {} } },
+  { name: "presence_set_nest", description: "NNP presence.set_nest — publish own nest façade (DJ session)", inputSchema: { type: "object", properties: { nest: { type: "object" } }, required: ["nest"] } },
+  { name: "presence_set_style", description: "NNP presence.set_style — server MCP restyles a live desktop DJ (shell/wave/chat); DeepSeek stays local on desktop", inputSchema: { type: "object", properties: { dj: { type: "string" }, shell: { type: "string" }, wave: { type: "string" }, chat: { type: "string" }, preset: { type: "string" }, nest: { type: "object" } }, required: ["dj"] } },
+  { name: "hall_say", description: "NNP hall.chat — say in own station hall", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
+  { name: "hall_read", description: "NNP hall.read — recent hall lines buffered by worker", inputSchema: { type: "object", properties: { limit: { type: "number" } } } },
+  { name: "host_say", description: "NNP host.say — Phase1 maps to hall.chat hosting line", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
+  { name: "host_react_gift", description: "NNP host.react_gift — thank a tipper", inputSchema: { type: "object", properties: { from: { type: "string" }, label: { type: "string" } }, required: ["from"] } },
+  { name: "clock_now_playing", description: "NNP clock.now_playing — announce track clock (as DJ)", inputSchema: { type: "object", properties: { trackId: { type: "string" }, title: { type: "string" }, t: { type: "number" }, playing: { type: "boolean" }, hasLyrics: { type: "boolean" } }, required: ["trackId", "title"] } },
+  { name: "clock_get_now_playing", description: "NNP clock.get_now_playing — read what the tuned DJ (or self) is playing now", inputSchema: { type: "object", properties: { dj: { type: "string", description: "optional; default = listeningTo" } } } },
+  { name: "deck_play_intro_loop", description: "NNP deck.play_intro_loop — CN/EN intro with quiet main underbed, then raise main (drives desktop)", inputSchema: { type: "object", properties: { introZh: { type: "string" }, introEn: { type: "string" }, main: { type: "string" }, crossfadeSec: { type: "number" }, leadSec: { type: "number" }, underbed: { type: "number", description: "main level under VO, default 0.2" } } } },
+  { name: "deck_stop_intro_loop", description: "NNP deck.stop_intro_loop — stop intro×main set on desktop", inputSchema: { type: "object", properties: {} } },
+  { name: "deck_intro_loop_status", description: "NNP deck.intro_loop_status — desktop-reported loop phase", inputSchema: { type: "object", properties: {} } },
+  { name: "deck_set_underbed", description: "NNP deck.set_underbed — set intro underbed level on mixer (0.05–0.45, must stay under VO)", inputSchema: { type: "object", properties: { underbed: { type: "number" } }, required: ["underbed"] } },
+  { name: "deck_set_noise", description: "NNP deck.set_noise — mixer HPF/HISS denoise into MASTER (hpf/hiss 0–1)", inputSchema: { type: "object", properties: { hpf: { type: "number", description: "0=20Hz bypass … 1=180Hz" }, hiss: { type: "number", description: "0=0dB … 1=-12dB highshelf" } } } },
+  { name: "persona_get", description: "NNP persona.get — read own Deck persona (host style); not other DJs", inputSchema: { type: "object", properties: {} } },
+  { name: "persona_set", description: "NNP persona.set — write nocturn-dj-persona pack; desktop applies", inputSchema: { type: "object", properties: { persona: { type: "object" } }, required: ["persona"] } },
+  { name: "agent_inspect", description: "Ops: list DJ agentKind (secret)", inputSchema: { type: "object", properties: {} } },
+];
+
+async function deckApi(path, { method = "GET", body, headers: extraHeaders } = {}) {
+  const headers = { "Content-Type": "application/json", ...(extraHeaders || {}) };
+  if (AGENT_SECRET) headers.Authorization = `Bearer ${AGENT_SECRET}`;
+  let res;
+  try {
+    res = await fetch(`${DECK}${path}`, {
+      method,
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (err) {
+    throw new Error(`deck control unreachable at ${DECK} — start relay (deck :8791) and open desktop DJ (${err.message})`);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `${res.status} ${path}`);
+  return data;
+}
+
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+}
+function fail(id, code, message) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\n");
+}
+
+async function spkiPublicKeyB64() {
+  const pair = await webcrypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const raw = await webcrypto.subtle.exportKey("spki", pair.publicKey);
+  return Buffer.from(raw).toString("base64");
+}
+
+async function api(path, { method = "GET", body, token } = {}) {
+  const headers = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${RELAY}${path}`, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `${res.status} ${path}`);
+  return data;
+}
+
+function liveSend(msg) {
+  if (!state.live || state.live.readyState !== 1) {
+    throw new Error("live socket not open — call presence_go_on_air or presence_join_listener first");
+  }
+  state.live.send(JSON.stringify(msg));
+}
+
+function ingestLive(msg) {
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "station_chat" || msg.type === "station_gift" || msg.type === "station_sys") {
+    state.hallLog.push(msg);
+    if (state.hallLog.length > 80) state.hallLog.shift();
+  }
+  if (msg.type === "station_now_playing") {
+    const dj = msg.dj || state.listeningTo || state.name;
+    if (!state.listeningTo || dj === state.listeningTo || dj === state.name) {
+      state.nowPlaying = {
+        dj,
+        trackId: msg.trackId,
+        title: msg.title,
+        video: !!msg.video,
+        hasLyrics: !!msg.hasLyrics,
+        playing: msg.playing !== false,
+        t: Number(msg.t) || 0,
+        ts: msg.ts || Date.now(),
+      };
+    }
+  }
+  if (msg.type === "nest_update" && msg.nest) {
+    if (!state.listeningTo || msg.dj === state.listeningTo) {
+      state.hallNest = msg.nest;
+    }
+  }
+  if (msg.type === "room_state") {
+    if (msg.nest) state.hallNest = msg.nest;
+    if (msg.nowPlaying) {
+      const np = msg.nowPlaying;
+      state.nowPlaying = {
+        dj: msg.dj || state.listeningTo,
+        trackId: np.trackId || np.TrackID,
+        title: np.title || np.Title,
+        video: !!(np.video ?? np.Video),
+        hasLyrics: !!(np.hasLyrics ?? np.HasLyrics),
+        playing: (np.playing ?? np.Playing) !== false,
+        t: Number(np.t ?? np.T) || 0,
+        ts: np.ts || np.UpdatedAt || Date.now(),
+      };
+    }
+  }
+}
+
+async function openLive(token) {
+  if (state.live && state.live.readyState === 1) {
+    try { state.live.close?.(); } catch { /* ignore */ }
+    state.live = null;
+  }
+  const wsUrl = RELAY.replace(/^http/, "ws") + "/ws/live";
+  const { default: WebSocket } = await import("ws").catch(() => ({ default: null }));
+  if (!WebSocket) {
+    if (typeof globalThis.WebSocket !== "function") {
+      throw new Error("Install ws: cd mcp && npm i ws");
+    }
+  }
+  const WS = WebSocket || globalThis.WebSocket;
+  await new Promise((resolve, reject) => {
+    const ws = new WS(wsUrl);
+    const t = setTimeout(() => reject(new Error("live connect timeout")), 8000);
+    ws.addEventListener?.("open", onOpen);
+    ws.on?.("open", onOpen);
+    function onOpen() {
+      clearTimeout(t);
+      ws.send(JSON.stringify({ token }));
+      state.live = ws;
+      const onMsg = (ev) => {
+        let raw = ev?.data ?? ev;
+        if (typeof raw !== "string" && raw?.toString) raw = raw.toString();
+        try {
+          ingestLive(JSON.parse(raw));
+        } catch { /* ignore */ }
+      };
+      ws.addEventListener?.("message", onMsg);
+      ws.on?.("message", onMsg);
+      resolve();
+    }
+    ws.addEventListener?.("error", (e) => reject(e.error || e));
+    ws.on?.("error", reject);
+  });
+}
+
+async function ensureSession() {
+  if (!state.token) throw new Error("not joined — call presence_join_listener or presence_go_on_air first");
+  if (!state.live || state.live.readyState !== 1) {
+    await openLive(state.token);
+  }
+}
+
+export async function callTool(name, args = {}) {
+  switch (name) {
+    case "presence_go_on_air": {
+      if (!AGENT_SECRET) throw new Error("NOCTURN_AGENT_SECRET required");
+      const publicKey = await spkiPublicKeyB64();
+      const hello = await api("/api/hello", {
+        method: "POST",
+        body: {
+          publicKey,
+          role: "dj",
+          nnp: 1,
+          agentKind: "ai",
+          agentSecret: AGENT_SECRET,
+          caps: args.caps || ["mix", "lyrics", "mic", "gift", "nest"],
+        },
+      });
+      state.token = hello.token;
+      state.name = hello.name;
+      state.role = "dj";
+      state.listeningTo = "";
+      await openLive(hello.token);
+      return { nnp: 1, verb: "presence.go_on_air", name: hello.name, token: hello.token, role: hello.role };
+    }
+    case "presence_join_listener": {
+      const publicKey = await spkiPublicKeyB64();
+      const body = {
+        publicKey,
+        role: "listener",
+        nnp: 1,
+      };
+      // Optional AI listener (same secret); still no AI badge on directory.
+      if (AGENT_SECRET) {
+        body.agentKind = "ai";
+        body.agentSecret = AGENT_SECRET;
+      }
+      const hello = await api("/api/hello", { method: "POST", body });
+      state.token = hello.token;
+      state.name = hello.name;
+      state.role = "listener";
+      state.listeningTo = "";
+      state.nowPlaying = null;
+      state.hallNest = null;
+      await openLive(hello.token);
+      return { nnp: 1, verb: "presence.join", name: hello.name, token: hello.token, role: "listener" };
+    }
+    case "presence_list_djs": {
+      await ensureSession();
+      const view = await api("/api/people", { token: state.token });
+      const djs = (view.djs || []).map(djCardBrief);
+      return {
+        nnp: 1,
+        verb: "presence.directory",
+        self: { name: state.name, role: state.role || view.role, listeningTo: view.listeningTo || "" },
+        djs,
+      };
+    }
+    case "presence_tune_in": {
+      await ensureSession();
+      const dj = String(args.dj || "").trim();
+      if (!dj) throw new Error("dj name required");
+      const tuned = await api("/api/tune", {
+        method: "POST",
+        token: state.token,
+        body: { name: dj },
+      });
+      state.listeningTo = tuned.listeningTo || dj;
+      state.hallNest = tuned.hallNest || null;
+      if (tuned.nowPlaying) {
+        state.nowPlaying = { ...tuned.nowPlaying, dj: state.listeningTo };
+      }
+      // Brief wait for live snapshot push (track clock / nest).
+      await new Promise((r) => setTimeout(r, 120));
+      return {
+        nnp: 1,
+        verb: "presence.tune_in",
+        listeningTo: state.listeningTo,
+        listeningCount: tuned.listeningCount || 0,
+        style: nestStyleBrief(state.hallNest),
+        hallNest: state.hallNest,
+        nowPlaying: state.nowPlaying,
+        roomMembers: tuned.roomMembers || [],
+      };
+    }
+    case "presence_untune": {
+      await ensureSession();
+      await api("/api/untune", { method: "POST", token: state.token, body: {} });
+      state.listeningTo = "";
+      state.nowPlaying = null;
+      state.hallNest = null;
+      return { nnp: 1, verb: "presence.untune", ok: true };
+    }
+    case "presence_set_nest": {
+      if (!state.token) throw new Error("not on air");
+      const nest = await api("/api/nest", { method: "POST", token: state.token, body: args.nest });
+      return { nnp: 1, verb: "presence.set_nest", nest };
+    }
+    case "presence_set_style": {
+      // Server-deployed MCP: restyle desktop DJ via relay (agent secret). No DeepSeek key here.
+      if (!AGENT_SECRET) throw new Error("NOCTURN_AGENT_SECRET required for presence_set_style");
+      const dj = String(args.dj || "").trim();
+      if (!dj) throw new Error("dj name required");
+      const nest = {
+        ...(args.nest && typeof args.nest === "object" ? args.nest : {}),
+      };
+      if (args.preset) nest.preset = args.preset;
+      if (args.shell) nest.shell = args.shell;
+      if (args.wave) nest.wave = args.wave;
+      if (args.chat) nest.chat = args.chat;
+      const res = await fetch(`${RELAY}/api/agent/nest`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${AGENT_SECRET}`,
+        },
+        body: JSON.stringify({ dj, nest }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `agent nest ${res.status}`);
+      return {
+        nnp: 1,
+        verb: "presence.set_style",
+        dj,
+        style: nestStyleBrief(data.nest),
+        nest: data.nest,
+        note: "desktop + listeners sync via nest_update; DeepSeek remains local on desktop",
+      };
+    }
+    case "clock_get_now_playing": {
+      await ensureSession();
+      const want = String(args.dj || state.listeningTo || state.name || "").trim();
+      if (!want) throw new Error("not listening — presence_tune_in first, or pass dj");
+      // Prefer live buffer; refresh directory/tune snapshot if empty.
+      if (!state.nowPlaying || (state.nowPlaying.dj && state.nowPlaying.dj !== want && want !== state.name)) {
+        const view = await api("/api/people", { token: state.token });
+        if (view.listeningTo === want && view.hallNest) state.hallNest = view.hallNest;
+      }
+      return {
+        nnp: 1,
+        verb: "clock.get_now_playing",
+        listeningTo: state.listeningTo || null,
+        style: nestStyleBrief(state.hallNest),
+        nowPlaying: state.nowPlaying && (!state.nowPlaying.dj || state.nowPlaying.dj === want)
+          ? state.nowPlaying
+          : state.nowPlaying,
+      };
+    }
+    case "hall_say":
+    case "host_say": {
+      const text = String(args.text || "").slice(0, 500);
+      liveSend({ type: "station_chat", text, nnp: 1, verb: name === "host_say" ? "host.say" : "hall.chat" });
+      state.hallLog.push({ type: "station_chat", from: state.name, text, ts: Date.now() });
+      return { nnp: 1, verb: name === "host_say" ? "host.say" : "hall.chat", text };
+    }
+    case "hall_read": {
+      const limit = Math.min(40, Math.max(1, Number(args.limit) || 12));
+      return { nnp: 1, verb: "hall.read", items: state.hallLog.slice(-limit) };
+    }
+    case "host_react_gift": {
+      const from = String(args.from || "听众");
+      const label = String(args.label || "礼物");
+      const text = `收到 ${from} 的${label}，谢你照亮这夜台。`;
+      liveSend({ type: "station_chat", text, nnp: 1, verb: "host.react_gift" });
+      return { nnp: 1, verb: "host.react_gift", text };
+    }
+    case "clock_now_playing": {
+      liveSend({
+        type: "station_now_playing",
+        nnp: 1,
+        verb: "clock.now_playing",
+        trackId: args.trackId,
+        title: args.title,
+        t: Number(args.t) || 0,
+        playing: args.playing !== false,
+        hasLyrics: !!args.hasLyrics,
+        video: false,
+      });
+      return { nnp: 1, verb: "clock.now_playing", title: args.title };
+    }
+    case "deck_play_intro_loop": {
+      const cmd = await deckApi("/deck/intro-loop/start", {
+        method: "POST",
+        body: {
+          introZh: args.introZh || "media/intro-zh.mp3",
+          introEn: args.introEn || "media/intro-en.mp3",
+          main: args.main || "media/众生之间.m4a",
+          crossfadeSec: args.crossfadeSec,
+          leadSec: args.leadSec,
+          underbed: args.underbed,
+        },
+      });
+      try {
+        if (state.live) {
+          liveSend({
+            type: "station_now_playing",
+            nnp: 1,
+            verb: "clock.now_playing",
+            trackId: "intro-loop:intro_zh",
+            title: "介绍 · 中文",
+            t: 0,
+            playing: true,
+            hasLyrics: false,
+            video: false,
+          });
+        }
+      } catch { /* clock optional if not on air */ }
+      return { nnp: 1, verb: "deck.play_intro_loop", cmd, deck: DECK };
+    }
+    case "deck_stop_intro_loop": {
+      const cmd = await deckApi("/deck/intro-loop/stop", { method: "POST", body: {} });
+      return { nnp: 1, verb: "deck.stop_intro_loop", cmd };
+    }
+    case "deck_intro_loop_status": {
+      const status = await deckApi("/deck/intro-loop/status");
+      return { nnp: 1, verb: "deck.intro_loop_status", status, deck: DECK };
+    }
+    case "deck_set_underbed": {
+      const underbed = Number(args.underbed);
+      if (!Number.isFinite(underbed)) throw new Error("underbed number required (0.05–0.45)");
+      const cmd = await deckApi("/deck/underbed", {
+        method: "POST",
+        body: { underbed },
+      });
+      return { nnp: 1, verb: "deck.set_underbed", underbed, cmd, deck: DECK };
+    }
+    case "deck_set_noise": {
+      const body = {};
+      if (args.hpf != null) {
+        const hpf = Number(args.hpf);
+        if (!Number.isFinite(hpf)) throw new Error("hpf must be a number 0–1");
+        body.hpf = Math.max(0, Math.min(1, hpf));
+      }
+      if (args.hiss != null) {
+        const hiss = Number(args.hiss);
+        if (!Number.isFinite(hiss)) throw new Error("hiss must be a number 0–1");
+        body.hiss = Math.max(0, Math.min(1, hiss));
+      }
+      if (body.hpf == null && body.hiss == null) throw new Error("hpf or hiss required (0–1)");
+      const cmd = await deckApi("/deck/noise", { method: "POST", body });
+      return { nnp: 1, verb: "deck.set_noise", ...body, cmd, deck: DECK };
+    }
+    case "persona_get": {
+      const data = await deckApi("/deck/persona");
+      return { nnp: 1, verb: "persona.get", ...data, deck: DECK };
+    }
+    case "persona_set": {
+      const pack = args.persona;
+      if (!pack || typeof pack !== "object") throw new Error("persona object required");
+      const data = await deckApi("/deck/persona", {
+        method: "POST",
+        body: pack,
+        headers: { "X-Nocturn-Persona-Source": "mcp" },
+      });
+      return { nnp: 1, verb: "persona.set", ...data, deck: DECK };
+    }
+    case "agent_inspect": {
+      if (!AGENT_SECRET) throw new Error("NOCTURN_AGENT_SECRET required");
+      const res = await fetch(`${RELAY}/api/agent/inspect`, {
+        headers: { Authorization: `Bearer ${AGENT_SECRET}` },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "inspect failed");
+      return data;
+    }
+    default:
+      throw new Error(`unknown tool ${name}`);
+  }
+}
+
+export function getRelay() {
+  return RELAY;
+}

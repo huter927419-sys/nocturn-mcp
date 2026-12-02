@@ -1,0 +1,22 @@
+{
+  "name": "nocturn-mcp",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Nocturn Night Protocol MCP — standalone server (no LLM API key)",
+  "bin": {
+    "nocturn-mcp": "./server.mjs",
+    "nocturn-mcp-gateway": "./gateway.mjs"
+  },
+  "scripts": {
+    "start": "node gateway.mjs",
+    "stdio": "node server.mjs",
+    "gateway": "node gateway.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
