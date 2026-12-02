@@ -23,6 +23,8 @@ function nestStyleBrief(nest) {
   if (!nest || typeof nest !== "object") return null;
   return {
     preset: nest.preset || "",
+    character: nest.character || "",
+    avatar: nest.avatar || "",
     shell: nest.shell || "",
     wave: nest.wave || "",
     chat: nest.chat || "",
@@ -30,6 +32,9 @@ function nestStyleBrief(nest) {
     slogan: nest.slogan || "",
     tvSize: nest.tvSize || "",
     stageSize: nest.stageSize || "",
+    // H5/Skill can't shaped-window: same prop layout as desktop; theme backdrop matches character.
+    backdrop: nest.character || nest.preset || "",
+    props: Array.isArray(nest.props) ? nest.props : undefined,
   };
 }
 
@@ -45,26 +50,28 @@ function djCardBrief(card) {
 }
 
 export const TOOLS = [
-  { name: "presence_go_on_air", description: "NNP presence.go_on_air — join as AI DJ", inputSchema: { type: "object", properties: { caps: { type: "array", items: { type: "string" } } } } },
-  { name: "presence_join_listener", description: "NNP presence.join — join as listener (can list DJs, tune in, hear clock)", inputSchema: { type: "object", properties: {} } },
+  { name: "presence_go_on_air", description: "[desktop DJ only] NNP presence.go_on_air — not nocturn-listener Skill", inputSchema: { type: "object", properties: { caps: { type: "array", items: { type: "string" } } } } },
+  { name: "presence_join_listener", description: "NNP presence.join — listener entry (nocturn-listener Skill): list DJs, tune in, hear clock", inputSchema: { type: "object", properties: {} } },
   { name: "presence_list_djs", description: "NNP presence.directory — list on-air DJs with façade style (shell/wave/chat)", inputSchema: { type: "object", properties: {} } },
   { name: "presence_tune_in", description: "NNP presence.tune_in — listen to a DJ; returns style + nowPlaying", inputSchema: { type: "object", properties: { dj: { type: "string" } }, required: ["dj"] } },
   { name: "presence_untune", description: "NNP presence.untune — stop listening", inputSchema: { type: "object", properties: {} } },
-  { name: "presence_set_nest", description: "NNP presence.set_nest — publish own nest façade (DJ session)", inputSchema: { type: "object", properties: { nest: { type: "object" } }, required: ["nest"] } },
+  { name: "presence_set_nest", description: "[desktop DJ only] NNP presence.set_nest — publish own nest façade", inputSchema: { type: "object", properties: { nest: { type: "object" } }, required: ["nest"] } },
   { name: "presence_set_style", description: "NNP presence.set_style — server MCP restyles a live desktop DJ (shell/wave/chat); DeepSeek stays local on desktop", inputSchema: { type: "object", properties: { dj: { type: "string" }, shell: { type: "string" }, wave: { type: "string" }, chat: { type: "string" }, preset: { type: "string" }, nest: { type: "object" } }, required: ["dj"] } },
-  { name: "hall_say", description: "NNP hall.chat — say in own station hall", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
-  { name: "hall_read", description: "NNP hall.read — recent hall lines buffered by worker", inputSchema: { type: "object", properties: { limit: { type: "number" } } } },
+  { name: "nest_get", description: "NNP nest.get — read current façade style for the tuned DJ (live nest_update buffer; same sync path as H5/desktop listeners)", inputSchema: { type: "object", properties: { dj: { type: "string", description: "optional; default = listeningTo" } } } },
+  { name: "session_snapshot", description: "Listener poll: nowPlaying + façade style + recent hall chat (parity with H5 listen/chat/restyle sync)", inputSchema: { type: "object", properties: { limit: { type: "number", description: "hall lines to include, default 12" } } } },
+  { name: "hall_say", description: "NNP hall.chat — say in the tuned DJ hall (listener) or own station hall (DJ)", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
+  { name: "hall_read", description: "NNP hall.read — recent hall lines from live buffer (chat/gift/sys)", inputSchema: { type: "object", properties: { limit: { type: "number" } } } },
   { name: "host_say", description: "NNP host.say — Phase1 maps to hall.chat hosting line", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
   { name: "host_react_gift", description: "NNP host.react_gift — thank a tipper", inputSchema: { type: "object", properties: { from: { type: "string" }, label: { type: "string" } }, required: ["from"] } },
-  { name: "clock_now_playing", description: "NNP clock.now_playing — announce track clock (as DJ)", inputSchema: { type: "object", properties: { trackId: { type: "string" }, title: { type: "string" }, t: { type: "number" }, playing: { type: "boolean" }, hasLyrics: { type: "boolean" } }, required: ["trackId", "title"] } },
+  { name: "clock_now_playing", description: "[desktop DJ only] NNP clock.now_playing — announce track clock", inputSchema: { type: "object", properties: { trackId: { type: "string" }, title: { type: "string" }, t: { type: "number" }, playing: { type: "boolean" }, hasLyrics: { type: "boolean" } }, required: ["trackId", "title"] } },
   { name: "clock_get_now_playing", description: "NNP clock.get_now_playing — read what the tuned DJ (or self) is playing now", inputSchema: { type: "object", properties: { dj: { type: "string", description: "optional; default = listeningTo" } } } },
-  { name: "deck_play_intro_loop", description: "NNP deck.play_intro_loop — CN/EN intro with quiet main underbed, then raise main (drives desktop)", inputSchema: { type: "object", properties: { introZh: { type: "string" }, introEn: { type: "string" }, main: { type: "string" }, crossfadeSec: { type: "number" }, leadSec: { type: "number" }, underbed: { type: "number", description: "main level under VO, default 0.2" } } } },
-  { name: "deck_stop_intro_loop", description: "NNP deck.stop_intro_loop — stop intro×main set on desktop", inputSchema: { type: "object", properties: {} } },
-  { name: "deck_intro_loop_status", description: "NNP deck.intro_loop_status — desktop-reported loop phase", inputSchema: { type: "object", properties: {} } },
-  { name: "deck_set_underbed", description: "NNP deck.set_underbed — set intro underbed level on mixer (0.05–0.45, must stay under VO)", inputSchema: { type: "object", properties: { underbed: { type: "number" } }, required: ["underbed"] } },
-  { name: "deck_set_noise", description: "NNP deck.set_noise — mixer HPF/HISS denoise into MASTER (hpf/hiss 0–1)", inputSchema: { type: "object", properties: { hpf: { type: "number", description: "0=20Hz bypass … 1=180Hz" }, hiss: { type: "number", description: "0=0dB … 1=-12dB highshelf" } } } },
-  { name: "persona_get", description: "NNP persona.get — read own Deck persona (host style); not other DJs", inputSchema: { type: "object", properties: {} } },
-  { name: "persona_set", description: "NNP persona.set — write nocturn-dj-persona pack; desktop applies", inputSchema: { type: "object", properties: { persona: { type: "object" } }, required: ["persona"] } },
+  { name: "deck_play_intro_loop", description: "[desktop DJ only] NNP deck.play_intro_loop — not nocturn-listener Skill", inputSchema: { type: "object", properties: { introZh: { type: "string" }, introEn: { type: "string" }, main: { type: "string" }, crossfadeSec: { type: "number" }, leadSec: { type: "number" }, underbed: { type: "number", description: "main level under VO, default 0.2" } } } },
+  { name: "deck_stop_intro_loop", description: "[desktop DJ only] NNP deck.stop_intro_loop", inputSchema: { type: "object", properties: {} } },
+  { name: "deck_intro_loop_status", description: "[desktop DJ only] NNP deck.intro_loop_status", inputSchema: { type: "object", properties: {} } },
+  { name: "deck_set_underbed", description: "[desktop DJ only] NNP deck.set_underbed", inputSchema: { type: "object", properties: { underbed: { type: "number" } }, required: ["underbed"] } },
+  { name: "deck_set_noise", description: "[desktop DJ only] NNP deck.set_noise", inputSchema: { type: "object", properties: { hpf: { type: "number", description: "0=20Hz bypass … 1=180Hz" }, hiss: { type: "number", description: "0=0dB … 1=-12dB highshelf" } } } },
+  { name: "persona_get", description: "[desktop DJ only] NNP persona.get — own Deck persona", inputSchema: { type: "object", properties: {} } },
+  { name: "persona_set", description: "[desktop DJ only] NNP persona.set", inputSchema: { type: "object", properties: { persona: { type: "object" } }, required: ["persona"] } },
   { name: "agent_inspect", description: "Ops: list DJ agentKind (secret)", inputSchema: { type: "object", properties: {} } },
 ];
 
@@ -354,16 +361,69 @@ export async function callTool(name, args = {}) {
           : state.nowPlaying,
       };
     }
+    case "nest_get": {
+      await ensureSession();
+      const want = String(args.dj || state.listeningTo || state.name || "").trim();
+      if (!want) throw new Error("not listening — presence_tune_in first, or pass dj");
+      // Live nest_update already fills hallNest; refresh people snapshot if empty.
+      if (!state.hallNest) {
+        try {
+          const view = await api("/api/people", { token: state.token });
+          if (view.hallNest) state.hallNest = view.hallNest;
+        } catch { /* keep buffer */ }
+      }
+      return {
+        nnp: 1,
+        verb: "nest.get",
+        listeningTo: state.listeningTo || null,
+        dj: want,
+        style: nestStyleBrief(state.hallNest),
+        hallNest: state.hallNest,
+        note: "updates arrive via nest_update on the live socket — same as H5/desktop listeners",
+      };
+    }
+    case "session_snapshot": {
+      await ensureSession();
+      if (!state.listeningTo && state.role !== "dj") {
+        throw new Error("not tuned — presence_tune_in first");
+      }
+      const limit = Math.min(40, Math.max(1, Number(args.limit) || 12));
+      return {
+        nnp: 1,
+        verb: "session.snapshot",
+        self: { name: state.name, role: state.role },
+        listeningTo: state.listeningTo || state.name || null,
+        style: nestStyleBrief(state.hallNest),
+        hallNest: state.hallNest,
+        nowPlaying: state.nowPlaying,
+        hall: state.hallLog.slice(-limit),
+      };
+    }
     case "hall_say":
     case "host_say": {
+      await ensureSession();
+      if (name === "hall_say" && state.role === "listener" && !state.listeningTo) {
+        throw new Error("tune in first — presence_tune_in before hall_say as listener");
+      }
       const text = String(args.text || "").slice(0, 500);
       liveSend({ type: "station_chat", text, nnp: 1, verb: name === "host_say" ? "host.say" : "hall.chat" });
       state.hallLog.push({ type: "station_chat", from: state.name, text, ts: Date.now() });
-      return { nnp: 1, verb: name === "host_say" ? "host.say" : "hall.chat", text };
+      return {
+        nnp: 1,
+        verb: name === "host_say" ? "host.say" : "hall.chat",
+        text,
+        listeningTo: state.listeningTo || null,
+      };
     }
     case "hall_read": {
+      await ensureSession();
       const limit = Math.min(40, Math.max(1, Number(args.limit) || 12));
-      return { nnp: 1, verb: "hall.read", items: state.hallLog.slice(-limit) };
+      return {
+        nnp: 1,
+        verb: "hall.read",
+        listeningTo: state.listeningTo || null,
+        items: state.hallLog.slice(-limit),
+      };
     }
     case "host_react_gift": {
       const from = String(args.from || "听众");

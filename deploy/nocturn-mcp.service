@@ -11,7 +11,9 @@ EnvironmentFile=-/mydata/nocturn-mcp/.env
 Environment=NOCTURN_RELAY=http://127.0.0.1:8787
 Environment=MCP_LISTEN_HOST=127.0.0.1
 Environment=MCP_LISTEN_PORT=8792
-ExecStart=/usr/bin/node /mydata/nocturn-mcp/gateway.mjs
+ExecStart=/usr/local/bin/node /mydata/nocturn-mcp/gateway.mjs
+# fallback if node only on PATH from apt:
+# ExecStart=/usr/bin/env node /mydata/nocturn-mcp/gateway.mjs
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true
