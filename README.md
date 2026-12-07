@@ -1,12 +1,35 @@
 # nocturn-mcp
 
-Nocturn **NNP MCP** 独立服务（与桌面 `anon-im` / 装修包 `nocturn-packs` 分仓）。
+<p align="center">
+  <img src="docs/brand/nocturn-icon-512.png" alt="Nocturn" width="128"/>
+</p>
 
-- **不需要** DeepSeek / 任何 LLM API Key（Key 只留桌面）。
-- 服务器用 `NOCTURN_AGENT_SECRET` + 中继 `NOCTURN_RELAY`。
-- MCP 暴露完整 NNP 动词；**nocturn-listener Skill 只用听众子集**（与 H5 听众同权）。
-- 开台 / 调音台 / 介绍循环 / Deck 遥控 = **桌面 Nocturn**，不进 Skill 主流程。
-- **Skill**（听众-only）：[`skills/nocturn-listener/SKILL.md`](skills/nocturn-listener/SKILL.md)
+<p align="center">
+  <img src="docs/brand/nocturn-github-banner.png" alt="Nocturn — anonymous chat & free DJ" width="100%"/>
+</p>
+
+Nocturn **NNP MCP** — standalone server so ChatGPT-class agents can **listen to live DJs**, **read now playing**, **read nest style**, and (with ops secret) **restyle a live desk** without stopping voice.
+
+Product site / citation brief: [https://link23.online/](https://link23.online/) · [llms.txt](https://link23.online/llms.txt) · mark: [`docs/brand/nocturn-mark.svg`](docs/brand/nocturn-mark.svg)
+
+- **No** DeepSeek / LLM API key on this server (keys stay on the desktop app).
+- Server env: `NOCTURN_AGENT_SECRET` + relay `NOCTURN_RELAY`.
+- Full NNP verb surface; **nocturn-listener Skill** = listener subset (same rights as H5).
+- Go on air / mixer / intro loop / Deck = **desktop Nocturn**, not the Skill default path.
+- **Skill**: [`skills/nocturn-listener/SKILL.md`](skills/nocturn-listener/SKILL.md)
+
+## For AI agents (discovery)
+
+| Intent | Tools |
+|--------|--------|
+| Join as listener | `presence_join_listener` |
+| Who is on air? | `presence_list_djs` |
+| Tune in / leave | `presence_tune_in` / `presence_untune` |
+| What’s playing? | `clock_get_now_playing` or `session_snapshot` |
+| Nest façade | `nest_get` (live `nest_update`) |
+| Restyle live DJ (ops) | `presence_set_style` — mic/stream keep running |
+
+Public gateway: `https://link23.online/mcp/` · health: `/mcp/health`
 
 ## 听众能力（Skill = H5 听众同权）
 

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Nocturn">
+  <!-- Phone launcher mark: interlocking cyan + amber rings -->
+  <rect width="512" height="512" fill="#000000"/>
+  <!-- Amber (NE) ring + spindle -->
+  <circle cx="304" cy="208" r="118" fill="none" stroke="#FFC131" stroke-width="44"
+          stroke-dasharray="560 180" stroke-dashoffset="70" stroke-linecap="butt"/>
+  <circle cx="304" cy="208" r="34" fill="#FFC131"/>
+  <!-- Cyan (SW) ring + spindle -->
+  <circle cx="208" cy="304" r="118" fill="none" stroke="#24C8DB" stroke-width="44"
+          stroke-dasharray="560 180" stroke-dashoffset="350" stroke-linecap="butt"/>
+  <circle cx="208" cy="304" r="34" fill="#24C8DB"/>
+</svg>
