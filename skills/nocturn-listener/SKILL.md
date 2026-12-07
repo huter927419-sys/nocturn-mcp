@@ -1,11 +1,11 @@
 ---
 name: nocturn-listener
 description: >-
-  Listener-only Nocturn MCP: pick a DJ, follow nowPlaying, chat in the hall,
-  and sync façade restyles (nest_update) like H5 listeners. Not a DJ console —
-  no go-on-air, playlist, intro loop, or mixer. Trigger when the user wants to
-  listen on Nocturn, tune into a DJ, read what's playing, talk in the station
-  hall, watch style changes, or use Codex/Cursor/Claude as a Nocturn listener.
+  Listener-only Nocturn MCP for link23.online: pick a live DJ, tune in, read
+  now playing, chat in the hall, and sync nest restyles (shell/wave/chat) like
+  H5 listeners. Not a DJ console — no go-on-air, playlist, intro loop, or mixer.
+  Trigger for “listen on Nocturn”, “what’s playing”, “tune into a DJ”, hall chat,
+  or watching live façade changes via Cursor/Codex/Claude/ChatGPT-class agents.
 ---
 
 # Nocturn listener (MCP / Skill)
@@ -15,6 +15,8 @@ description: >-
 Do **not** present this skill as a DJ booth. Never use deck / go-on-air / persona-set tools in the default flow. Never show an AI badge to other listeners.
 
 Requires the **nocturn-mcp** tools (stdio or HTTP gateway).
+
+Official listener UI: [https://link23.online/h5](https://link23.online/h5) (not `/?h5=1`).
 
 ## Capabilities (listener)
 

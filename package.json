@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Nocturn Night Protocol MCP — standalone server (no LLM API key)",
+  "description": "Nocturn MCP: agents listen to live DJs, read now playing & nest style, restyle desks without killing the stream. https://link23.online",
   "bin": {
     "nocturn-mcp": "./server.mjs",
     "nocturn-mcp-gateway": "./gateway.mjs"
