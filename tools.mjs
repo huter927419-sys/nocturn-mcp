@@ -2,22 +2,75 @@
  * Nocturn NNP MCP tool core — shared by stdio server and HTTP gateway.
  * No DeepSeek / LLM API key. Server uses NOCTURN_AGENT_SECRET + NOCTURN_RELAY only.
  */
-import { webcrypto } from "node:crypto";
+import { webcrypto, randomBytes } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 const RELAY = (process.env.NOCTURN_RELAY || "http://127.0.0.1:8787").replace(/\/$/, "");
 const DECK = (process.env.NOCTURN_DECK_URL || "http://127.0.0.1:8791").replace(/\/$/, "");
 const AGENT_SECRET = process.env.NOCTURN_AGENT_SECRET || "";
 
-const state = {
+function blankState(extra = {}) {
+  return {
+    token: "",
+    name: "",
+    role: "",
+    listeningTo: "",
+    live: null,
+    hallLog: [],
+    nowPlaying: null, // last station_now_playing for listeningTo / own hall
+    hallNest: null,
+    /** Chat sessions are plain listeners — not the shared ops AI identity. */
+    plainListener: false,
+    ...extra,
+  };
+}
+
+const opsState = blankState({
   token: process.env.NOCTURN_TOKEN || "",
   name: process.env.NOCTURN_NAME || "",
-  role: "",
-  listeningTo: "",
-  live: null,
-  hallLog: [],
-  nowPlaying: null, // last station_now_playing for listeningTo / own hall
-  hallNest: null,
-};
+});
+
+const sessionStore = new AsyncLocalStorage();
+
+/** Active store: a chat session while one is bound, otherwise the ops identity. */
+const state = new Proxy(opsState, {
+  get(_target, prop) {
+    const current = sessionStore.getStore() || opsState;
+    return current[prop];
+  },
+  set(_target, prop, value) {
+    const current = sessionStore.getStore() || opsState;
+    current[prop] = value;
+    return true;
+  },
+});
+
+const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
+/** @type {Map<string, { state: ReturnType<typeof blankState>, expires: number }>} */
+const chatSessions = new Map();
+
+/** Tools a dynamic chat session may call. Ops secret keeps the rest. */
+const LISTENER_TOOLS = new Set([
+  "presence_join_listener",
+  "presence_list_djs",
+  "presence_tune_in",
+  "presence_untune",
+  "nest_get",
+  "session_snapshot",
+  "hall_say",
+  "hall_read",
+  "clock_get_now_playing",
+]);
+
+function sweepSessions() {
+  const now = Date.now();
+  for (const [id, row] of chatSessions) {
+    if (row.expires > now) continue;
+    try { row.state.live?.close?.(); } catch { /* ignore */ }
+    chatSessions.delete(id);
+  }
+}
+setInterval(sweepSessions, 60_000).unref?.();
 
 function nestStyleBrief(nest) {
   if (!nest || typeof nest !== "object") return null;
@@ -245,8 +298,9 @@ export async function callTool(name, args = {}) {
         role: "listener",
         nnp: 1,
       };
-      // Optional AI listener (same secret); still no AI badge on directory.
-      if (AGENT_SECRET) {
+      // Ops identity may join as audited AI. Chat sessions stay plain listeners
+      // so each caller gets their own hall name.
+      if (AGENT_SECRET && !state.plainListener) {
         body.agentKind = "ai";
         body.agentSecret = AGENT_SECRET;
       }
@@ -411,6 +465,7 @@ export async function callTool(name, args = {}) {
       return {
         nnp: 1,
         verb: name === "host_say" ? "host.say" : "hall.chat",
+        from: state.name,
         text,
         listeningTo: state.listeningTo || null,
       };
@@ -538,4 +593,86 @@ export async function callTool(name, args = {}) {
 
 export function getRelay() {
   return RELAY;
+}
+
+export function listenerToolNames() {
+  return [...LISTENER_TOOLS];
+}
+
+function publicJoin(joined) {
+  return {
+    nnp: joined.nnp,
+    verb: joined.verb,
+    name: joined.name,
+    role: joined.role || "listener",
+  };
+}
+
+/**
+ * Mint one anonymous listener. No account: the relay assigns a fresh hall name,
+ * and the session token is the only handle for later chat from that name.
+ */
+export async function openChatSession() {
+  sweepSessions();
+  if (chatSessions.size >= 400) {
+    const err = new Error("too many listeners");
+    err.status = 429;
+    throw err;
+  }
+  const id = randomBytes(24).toString("hex");
+  const row = { state: blankState({ plainListener: true }), expires: Date.now() + SESSION_TTL_MS };
+  chatSessions.set(id, row);
+  try {
+    const joined = await sessionStore.run(row.state, () => callTool("presence_join_listener", {}));
+    return {
+      session: id,
+      ...publicJoin(joined),
+      expiresIn: Math.floor(SESSION_TTL_MS / 1000),
+    };
+  } catch (err) {
+    chatSessions.delete(id);
+    throw err;
+  }
+}
+
+export function closeChatSession(id) {
+  const row = chatSessions.get(id);
+  if (!row) return false;
+  try { row.state.live?.close?.(); } catch { /* ignore */ }
+  chatSessions.delete(id);
+  return true;
+}
+
+export function chatSessionView(id) {
+  const row = chatSessions.get(id);
+  if (!row || row.expires <= Date.now()) return null;
+  return {
+    name: row.state.name,
+    role: row.state.role || "listener",
+    listeningTo: row.state.listeningTo || "",
+    expiresIn: Math.max(0, Math.floor((row.expires - Date.now()) / 1000)),
+  };
+}
+
+export async function callToolAsSession(id, name, args = {}) {
+  sweepSessions();
+  const row = chatSessions.get(id);
+  if (!row || row.expires <= Date.now()) {
+    if (row) closeChatSession(id);
+    const err = new Error("session expired — POST /session again");
+    err.status = 401;
+    throw err;
+  }
+  if (!LISTENER_TOOLS.has(name)) {
+    const err = new Error("this tool needs the ops agent secret, not a chat session");
+    err.status = 403;
+    throw err;
+  }
+  row.expires = Date.now() + SESSION_TTL_MS;
+  const result = await sessionStore.run(row.state, () => callTool(name, args));
+  if (result && typeof result === "object" && "token" in result) {
+    const { token: _drop, ...rest } = result;
+    return rest;
+  }
+  return result;
 }

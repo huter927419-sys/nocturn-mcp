@@ -40,15 +40,31 @@ claude mcp add nocturn-mcp -- node ./server.mjs
 把 Skill 拷到 Agent 的 skills 目录，或在对话里 `@skills/nocturn-listener`。
 
 ```bash
-# 健康检查
+# 健康检查（本机 / 公网）
 curl -s http://127.0.0.1:8792/health
+curl -s https://link23.online/mcp/health
 
-# 调工具（需 agent secret）
-curl -s -X POST http://127.0.0.1:8792/tools/call \
+# 运维：静态密钥，可换皮 / inspect（共用一个 ops 身份）
+curl -s -X POST https://link23.online/mcp/tools/call \
   -H "Authorization: Bearer $NOCTURN_AGENT_SECRET" \
   -H "Content-Type: application/json" \
   -d '{"name":"agent_inspect","arguments":{}}'
+
+# Cursor / Claude：OAuth 2.1 授权码 + PKCE（标准 MCP）
+# 客户端打开 https://link23.online/mcp/authorize → 点「进入夜台」
+# → code 换 access_token / refresh_token；Bearer 调工具；refresh 续期名字不变
+
+curl -s https://link23.online/mcp/.well-known/oauth-protected-resource
+curl -s https://link23.online/mcp/.well-known/oauth-authorization-server
 ```
+
+公网入口：`https://link23.online/mcp/`（nginx 反代到本机 `127.0.0.1:8792`）。
+
+| 凭证 | 怎么来 | 能做什么 |
+|------|--------|----------|
+| `NOCTURN_AGENT_SECRET` | 只留服务器运维 | 换皮、inspect、开台、调音台 |
+| OAuth `access_token` | 浏览器点一次「进入夜台」后由客户端换得 | 该听众名：选 DJ、听歌、大厅聊天 |
+| OAuth `refresh_token` | 同上，本地保存 | 短时掉线后续期，名字不变 |
 
 ## 环境变量
 
@@ -80,7 +96,7 @@ npm run stdio          # Cursor MCP
 # REMOTE_DIR=/mydata/nocturn-mcp  REMOTE_UPLOAD=/mydata/uploads
 ```
 
-监听 `127.0.0.1:8792`。中继同机：`http://127.0.0.1:8787`。
+进程仍只监听 `127.0.0.1:8792`；公网走 nginx：`https://link23.online/mcp/`。中继同机：`http://127.0.0.1:8787`。
 
 ## 与桌面分工
 
