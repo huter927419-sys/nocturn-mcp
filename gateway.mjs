@@ -11,7 +11,10 @@
  *   GET|POST /authorize   browser consent → redirect with code
  *   POST /register        dynamic client registration
  *   POST /token           code|refresh → access_token
- * Tools:
+ * MCP Streamable HTTP (JSON-RPC at /):
+ *   POST /  initialize | tools/list | tools/call | ping
+ *   (no Bearer → 401 + WWW-Authenticate; web /h5 stay anonymous elsewhere)
+ * REST helpers:
  *   GET  /tools
  *   POST /tools/call
  * Legacy anonymous (non-MCP clients):
@@ -113,6 +116,86 @@ function unauthorized(res) {
   });
 }
 
+function rpcResult(res, id, result) {
+  return json(res, 200, { jsonrpc: "2.0", id: id ?? null, result });
+}
+
+function rpcError(res, id, code, message, httpStatus = 200) {
+  return json(res, httpStatus, {
+    jsonrpc: "2.0",
+    id: id ?? null,
+    error: { code, message },
+  });
+}
+
+function toolsForAuth(token) {
+  if (isOps(token)) return TOOLS;
+  const sid = sessionFromBearer(token);
+  if (!sid) return null;
+  const allow = new Set(listenerToolNames());
+  return TOOLS.filter((t) => allow.has(t.name));
+}
+
+async function handleMcpRpc(req, res, msg) {
+  if (!msg || msg.jsonrpc !== "2.0" || !msg.method) {
+    return rpcError(res, msg?.id, -32600, "invalid JSON-RPC request");
+  }
+  const { id, method, params } = msg;
+  const token = bearerOf(req);
+
+  // OAuth-protected MCP resource: bare POSTs advertise Bearer (not 404).
+  // Web /h5 anonymous listen stays on the relay; Agent path requires nocturn:listener.
+  if (!token) return unauthorized(res);
+
+  if (method === "initialize") {
+    return rpcResult(res, id, {
+      protocolVersion: "2024-11-05",
+      serverInfo: { name: "nocturn-nnp-mcp", version: "0.3.0" },
+      capabilities: { tools: {} },
+      instructions:
+        "Nocturn listener MCP. Scope nocturn:listener. Use presence_join_listener → presence_list_djs → presence_tune_in. Web /h5 stays anonymous; this Agent path uses OAuth Bearer.",
+    });
+  }
+  if (method === "notifications/initialized") {
+    res.writeHead(202, { "Content-Length": "0" });
+    return res.end();
+  }
+  if (method === "ping") {
+    return rpcResult(res, id, {});
+  }
+  if (method === "tools/list") {
+    const tools = toolsForAuth(token);
+    if (!tools) return unauthorized(res);
+    return rpcResult(res, id, { tools });
+  }
+  if (method === "tools/call") {
+    const name = params?.name;
+    const args = params?.arguments || {};
+    if (!name) return rpcError(res, id, -32602, "name required");
+    try {
+      let result;
+      if (isOps(token)) {
+        const sessionHeader = (req.headers["x-nocturn-session"] || "").toString().trim();
+        result = sessionHeader
+          ? await callToolAsSession(sessionHeader, name, args)
+          : await callTool(name, args);
+      } else {
+        const sid = sessionFromBearer(token);
+        if (!sid) return unauthorized(res);
+        result = await callToolAsSession(sid, name, args);
+      }
+      return rpcResult(res, id, {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      });
+    } catch (err) {
+      return rpcError(res, id, -32000, err.message || String(err));
+    }
+  }
+  if (id !== undefined) return rpcError(res, id, -32601, `method not found: ${method}`);
+  res.writeHead(204);
+  return res.end();
+}
+
 function clientIp(req) {
   const xf = req.headers["x-forwarded-for"];
   if (typeof xf === "string" && xf.trim()) return xf.split(",")[0].trim();
@@ -148,6 +231,22 @@ setInterval(() => {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
   try {
+    if (req.method === "GET" && (url.pathname === "/" || url.pathname === "")) {
+      return json(res, 200, {
+        ok: true,
+        service: "nocturn-mcp",
+        transport: "streamable-http",
+        mcp: { post: "/", methods: ["initialize", "tools/list", "tools/call", "ping"] },
+        oauth: {
+          scope: "nocturn:listener",
+          protectedResource: `${oauth.publicBase()}/.well-known/oauth-protected-resource`,
+          authorizationServer: `${oauth.publicBase()}/.well-known/oauth-authorization-server`,
+        },
+        rest: { tools: "/tools", call: "/tools/call", health: "/health" },
+        note: "Agent MCP uses OAuth Bearer (nocturn:listener). Web /h5 anonymous listen is separate.",
+      });
+    }
+
     if (req.method === "GET" && url.pathname === "/health") {
       return json(res, 200, {
         ok: true,
@@ -159,6 +258,16 @@ const server = http.createServer(async (req, res) => {
         oauth: true,
         publicUrl: oauth.publicBase(),
       });
+    }
+
+    // MCP Streamable HTTP JSON-RPC (nginx /mcp/ → /)
+    if (req.method === "POST" && (url.pathname === "/" || url.pathname === "")) {
+      const body = await readBody(req);
+      if (Array.isArray(body)) {
+        // Batch not required; reject clearly.
+        return json(res, 400, { error: "JSON-RPC batch not supported" });
+      }
+      return handleMcpRpc(req, res, body);
     }
 
     if (

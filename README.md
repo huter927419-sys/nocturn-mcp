@@ -79,9 +79,17 @@ curl -s -X POST https://link23.online/mcp/tools/call \
 
 curl -s https://link23.online/mcp/.well-known/oauth-protected-resource
 curl -s https://link23.online/mcp/.well-known/oauth-authorization-server
+
+# Streamable HTTP：POST /mcp/ 走 JSON-RPC（无令牌 → 401 + WWW-Authenticate）
+curl -s -D- -X POST https://link23.online/mcp/ \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"0"}}}' \
+  -o /dev/null
 ```
 
 公网入口：`https://link23.online/mcp/`（nginx 反代到本机 `127.0.0.1:8792`）。
+
+网页 `/h5` **匿名收听** 与 Agent **OAuth（scope `nocturn:listener`）** 同时成立：前者走中继大厅，后者打 MCP 网关；无 Bearer 时 `/mcp/`、`/mcp/tools`、`/mcp/tools/call` 均 401 并带 `WWW-Authenticate`。
 
 | 凭证 | 怎么来 | 能做什么 |
 |------|--------|----------|
