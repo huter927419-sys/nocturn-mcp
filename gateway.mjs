@@ -28,6 +28,7 @@ import {
   callToolAsSession,
   chatSessionView,
   closeChatSession,
+  getDeck,
   getRelay,
   listenerToolNames,
   openChatSession,
@@ -38,11 +39,22 @@ const HOST = process.env.MCP_LISTEN_HOST || "127.0.0.1";
 const PORT = Number(process.env.MCP_LISTEN_PORT || 8792);
 const SECRET = (process.env.NOCTURN_AGENT_SECRET || "").trim();
 const CHALLENGE_TTL_MS = 2 * 60 * 1000;
+// Minting a listener is the expensive step (a relay join + a 2h slot), so
+// /session/start and the OAuth consent POST share one bucket.
 const MINT_PER_MINUTE = 12;
+// Opening a consent page is cheap but still allocates a pending request; cap it
+// separately so one client can't hold thousands of half-finished authorizations.
+const AUTHORIZE_PER_MINUTE = 20;
+const REGISTER_PER_MINUTE = 10;
+const RATE_WINDOW_MS = 60_000;
 /** @type {Map<string, number>} */
 const challenges = new Map();
 /** @type {Map<string, number[]>} */
 const mintHits = new Map();
+/** @type {Map<string, number[]>} */
+const authorizeHits = new Map();
+/** @type {Map<string, number[]>} */
+const registerHits = new Map();
 
 function json(res, status, body, extraHeaders = {}) {
   const raw = JSON.stringify(body);
@@ -116,12 +128,69 @@ function unauthorized(res) {
   });
 }
 
-function rpcResult(res, id, result) {
-  return json(res, 200, { jsonrpc: "2.0", id: id ?? null, result });
+// --- MCP Streamable HTTP ---------------------------------------------------
+// Protocol revisions this server speaks, newest first. A client that asks for
+// one of these gets it echoed back; anything else gets the newest, which the
+// client may reject.
+const MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const MCP_LATEST = MCP_VERSIONS[0];
+const MCP_SESSION_TTL_MS = 6 * 60 * 60 * 1000;
+/** @type {Map<string, number>} */
+const mcpSessions = new Map();
+
+function negotiateVersion(requested) {
+  const v = String(requested || "").trim();
+  return MCP_VERSIONS.includes(v) ? v : MCP_LATEST;
 }
 
-function rpcError(res, id, code, message, httpStatus = 200) {
-  return json(res, httpStatus, {
+function newMcpSession() {
+  const id = randomBytes(18).toString("hex");
+  mcpSessions.set(id, Date.now() + MCP_SESSION_TTL_MS);
+  return id;
+}
+
+/** Unknown session ids are 404 per spec; a missing one is tolerated (older clients). */
+function sessionKnown(id) {
+  const exp = mcpSessions.get(id);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    mcpSessions.delete(id);
+    return false;
+  }
+  return true;
+}
+
+function wantsSseOnly(req) {
+  const accept = String(req.headers.accept || "");
+  return accept.includes("text/event-stream") && !accept.includes("application/json");
+}
+
+/**
+ * JSON-RPC over either a JSON body or a single SSE event. Streamable HTTP lets
+ * a server answer a POST with either; clients that ask for SSE only (no
+ * application/json in Accept) get one `message` event and the stream closes,
+ * because this server never sends anything unsolicited.
+ */
+function rpcSend(req, res, status, payload, extraHeaders = {}) {
+  if (wantsSseOnly(req)) {
+    const body = `event: message\ndata: ${JSON.stringify(payload)}\n\n`;
+    res.writeHead(status, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "Content-Length": Buffer.byteLength(body),
+      ...extraHeaders,
+    });
+    return res.end(body);
+  }
+  return json(res, status, payload, extraHeaders);
+}
+
+function rpcResult(req, res, id, result, extraHeaders = {}) {
+  return rpcSend(req, res, 200, { jsonrpc: "2.0", id: id ?? null, result }, extraHeaders);
+}
+
+function rpcError(req, res, id, code, message, httpStatus = 200) {
+  return rpcSend(req, res, httpStatus, {
     jsonrpc: "2.0",
     id: id ?? null,
     error: { code, message },
@@ -138,7 +207,7 @@ function toolsForAuth(token) {
 
 async function handleMcpRpc(req, res, msg) {
   if (!msg || msg.jsonrpc !== "2.0" || !msg.method) {
-    return rpcError(res, msg?.id, -32600, "invalid JSON-RPC request");
+    return rpcError(req, res, msg?.id, -32600, "invalid JSON-RPC request");
   }
   const { id, method, params } = msg;
   const token = bearerOf(req);
@@ -148,30 +217,37 @@ async function handleMcpRpc(req, res, msg) {
   if (!token) return unauthorized(res);
 
   if (method === "initialize") {
-    return rpcResult(res, id, {
-      protocolVersion: "2024-11-05",
-      serverInfo: { name: "nocturn-nnp-mcp", version: "0.3.0" },
+    const session = newMcpSession();
+    return rpcResult(req, res, id, {
+      protocolVersion: negotiateVersion(params?.protocolVersion),
+      serverInfo: { name: "nocturn-nnp-mcp", version: "0.4.0" },
       capabilities: { tools: {} },
       instructions:
         "Nocturn listener MCP. Scope nocturn:listener. Use presence_join_listener → presence_list_djs → presence_tune_in. Web /h5 stays anonymous; this Agent path uses OAuth Bearer.",
-    });
+    }, { "Mcp-Session-Id": session });
+  }
+  // A session id that we never issued (or already expired) means the client
+  // must start over — spec asks for 404 here.
+  const mcpSession = String(req.headers["mcp-session-id"] || "").trim();
+  if (mcpSession && !sessionKnown(mcpSession)) {
+    return rpcError(req, res, id, -32000, "unknown MCP session — send initialize again", 404);
   }
   if (method === "notifications/initialized") {
     res.writeHead(202, { "Content-Length": "0" });
     return res.end();
   }
   if (method === "ping") {
-    return rpcResult(res, id, {});
+    return rpcResult(req, res, id, {});
   }
   if (method === "tools/list") {
     const tools = toolsForAuth(token);
     if (!tools) return unauthorized(res);
-    return rpcResult(res, id, { tools });
+    return rpcResult(req, res, id, { tools });
   }
   if (method === "tools/call") {
     const name = params?.name;
     const args = params?.arguments || {};
-    if (!name) return rpcError(res, id, -32602, "name required");
+    if (!name) return rpcError(req, res, id, -32602, "name required");
     try {
       let result;
       if (isOps(token)) {
@@ -184,34 +260,72 @@ async function handleMcpRpc(req, res, msg) {
         if (!sid) return unauthorized(res);
         result = await callToolAsSession(sid, name, args);
       }
-      return rpcResult(res, id, {
+      return rpcResult(req, res, id, {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
       });
     } catch (err) {
-      return rpcError(res, id, -32000, err.message || String(err));
+      return rpcError(req, res, id, -32000, err.message || String(err));
     }
   }
-  if (id !== undefined) return rpcError(res, id, -32601, `method not found: ${method}`);
+  if (id !== undefined) return rpcError(req, res, id, -32601, `method not found: ${method}`);
   res.writeHead(204);
   return res.end();
 }
 
+/**
+ * Client IP for rate limiting.
+ *
+ * Only proxy-written headers are trusted. `X-Forwarded-For` is taken from its
+ * LAST entry because nginx uses `$proxy_add_x_forwarded_for`, which appends the
+ * peer address to whatever the client sent — the first entry is attacker
+ * controlled and rotating it used to defeat every limiter here.
+ */
 function clientIp(req) {
+  const real = req.headers["x-real-ip"];
+  if (typeof real === "string" && real.trim()) return real.trim();
   const xf = req.headers["x-forwarded-for"];
-  if (typeof xf === "string" && xf.trim()) return xf.split(",")[0].trim();
+  if (typeof xf === "string" && xf.trim()) {
+    const parts = xf.split(",").map((p) => p.trim()).filter(Boolean);
+    if (parts.length) return parts[parts.length - 1];
+  }
   return req.socket?.remoteAddress || "local";
 }
 
-function allowMint(ip) {
+/** Sliding-window limiter shared by the mint/authorize/register buckets. */
+function allow(bucket, ip, limit) {
   const now = Date.now();
-  const recent = (mintHits.get(ip) || []).filter((t) => now - t < 60_000);
-  if (recent.length >= MINT_PER_MINUTE) {
-    mintHits.set(ip, recent);
+  const recent = (bucket.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (recent.length >= limit) {
+    bucket.set(ip, recent);
     return false;
   }
   recent.push(now);
-  mintHits.set(ip, recent);
+  bucket.set(ip, recent);
   return true;
+}
+
+function allowMint(ip) {
+  return allow(mintHits, ip, MINT_PER_MINUTE);
+}
+
+function allowAuthorize(ip) {
+  return allow(authorizeHits, ip, AUTHORIZE_PER_MINUTE);
+}
+
+function allowRegister(ip) {
+  return allow(registerHits, ip, REGISTER_PER_MINUTE);
+}
+
+/** Drop idle limiter keys so per-IP maps can't grow without bound. */
+function sweepRateBuckets() {
+  const now = Date.now();
+  for (const bucket of [mintHits, authorizeHits, registerHits]) {
+    for (const [ip, stamps] of bucket) {
+      const recent = stamps.filter((t) => now - t < RATE_WINDOW_MS);
+      if (recent.length) bucket.set(ip, recent);
+      else bucket.delete(ip);
+    }
+  }
 }
 
 function takeChallenge(id) {
@@ -226,17 +340,27 @@ setInterval(() => {
   for (const [id, exp] of challenges) {
     if (exp <= now) challenges.delete(id);
   }
+  sweepRateBuckets();
+  for (const [id, exp] of mcpSessions) {
+    if (exp <= now) mcpSessions.delete(id);
+  }
 }, 30_000).unref?.();
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
   try {
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "")) {
+      // An MCP client opening the listening stream: we never push unsolicited
+      // messages, so decline the way the spec allows instead of handing it JSON.
+      if (String(req.headers.accept || "").includes("text/event-stream")) {
+        res.writeHead(405, { Allow: "POST, DELETE", "Content-Length": "0" });
+        return res.end();
+      }
       return json(res, 200, {
         ok: true,
         service: "nocturn-mcp",
         transport: "streamable-http",
-        mcp: { post: "/", methods: ["initialize", "tools/list", "tools/call", "ping"] },
+        mcp: { post: "/", methods: ["initialize", "tools/list", "tools/call", "ping"], protocolVersions: MCP_VERSIONS },
         oauth: {
           scope: "nocturn:listener",
           protectedResource: `${oauth.publicBase()}/.well-known/oauth-protected-resource`,
@@ -253,6 +377,7 @@ const server = http.createServer(async (req, res) => {
         service: "nocturn-mcp",
         nnp: 1,
         relay: getRelay(),
+        deck: getDeck() || null,
         tools: TOOLS.length,
         hasAgentSecret: !!SECRET,
         oauth: true,
@@ -268,6 +393,24 @@ const server = http.createServer(async (req, res) => {
         return json(res, 400, { error: "JSON-RPC batch not supported" });
       }
       return handleMcpRpc(req, res, body);
+    }
+
+    // Server-initiated streams are not implemented (every tool is a reply to a
+    // call), so the listening GET is declined the way the spec allows.
+    if (
+      req.method === "GET"
+      && (url.pathname === "/" || url.pathname === "")
+      && String(req.headers.accept || "").includes("text/event-stream")
+    ) {
+      res.writeHead(405, { Allow: "POST, DELETE", "Content-Length": "0" });
+      return res.end();
+    }
+
+    if (req.method === "DELETE" && (url.pathname === "/" || url.pathname === "")) {
+      const sid = String(req.headers["mcp-session-id"] || "").trim();
+      if (!sid) return json(res, 400, { error: "Mcp-Session-Id required" });
+      const dropped = mcpSessions.delete(sid);
+      return json(res, dropped ? 200 : 404, { ok: dropped });
     }
 
     if (
@@ -286,12 +429,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/register") {
+      if (!allowRegister(clientIp(req))) return json(res, 429, { error: "slow down" });
       const body = await readBody(req);
       const registered = oauth.registerClient(body);
       return json(res, 201, registered);
     }
 
     if (req.method === "GET" && url.pathname === "/authorize") {
+      // Every consent page holds a pending request that becomes a listener.
+      if (!allowAuthorize(clientIp(req))) {
+        return html(res, 429, oauth.authorizePageHtml("", "请求太频繁，请稍后再试。"));
+      }
       try {
         const rid = oauth.beginAuthorize(Object.fromEntries(url.searchParams));
         return html(res, 200, oauth.authorizePageHtml(rid));
@@ -300,6 +448,10 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === "POST" && url.pathname === "/authorize") {
+      // Same bucket as /session/start: this is where a real listener is minted.
+      if (!allowMint(clientIp(req))) {
+        return html(res, 429, oauth.authorizePageHtml("", "请求太频繁，请稍后再试。"));
+      }
       const body = await readBody(req);
       const done = await oauth.completeAuthorize(String(body.rid || ""));
       res.writeHead(302, { Location: done.redirect });

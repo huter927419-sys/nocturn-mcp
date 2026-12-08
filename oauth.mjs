@@ -42,13 +42,31 @@ function safeEq(a, b) {
   return timingSafeEqual(A, B);
 }
 
+/** Hard ceiling on live bearer/refresh tokens, as a backstop to the sweep. */
+const MAX_TOKENS = 4000;
+
 function sweep() {
   const now = Date.now();
   for (const [k, v] of authRequests) if (v.exp <= now) authRequests.delete(k);
   for (const [k, v] of authCodes) if (v.exp <= now) authCodes.delete(k);
-  for (const [k, v] of accessTokens) if (v.exp <= now) accessTokens.delete(k);
-  for (const [k, v] of refreshTokens) if (v.exp <= now) refreshTokens.delete(k);
+  for (const [k, v] of accessTokens) if (v.exp <= now || !chatSessionView(v.sessionId)) accessTokens.delete(k);
+  // A refresh token used to outlive its chat session by up to 30 days, so every
+  // authorization ever granted kept an entry alive long after the listener was
+  // gone. Tie them to the session that issued them.
+  for (const [k, v] of refreshTokens) if (v.exp <= now || !chatSessionView(v.sessionId)) refreshTokens.delete(k);
+  trimTokens(accessTokens);
+  trimTokens(refreshTokens);
 }
+
+/** Evict the oldest entries first when a table exceeds its ceiling. */
+function trimTokens(table) {
+  while (table.size > MAX_TOKENS) {
+    const oldest = table.keys().next().value;
+    if (oldest === undefined) return;
+    table.delete(oldest);
+  }
+}
+
 setInterval(sweep, 60_000).unref?.();
 
 export function publicBase() {
@@ -93,6 +111,11 @@ function redirectAllowed(uri) {
   return false;
 }
 
+/** Client registrations are anonymous and never need to outlive a session. */
+const MAX_CLIENTS = 2000;
+/** Upper bound on half-finished consent pages held in memory. */
+const MAX_PENDING_AUTH = 2000;
+
 export function registerClient(body = {}) {
   const redirect_uris = Array.isArray(body.redirect_uris) ? body.redirect_uris.map(String) : [];
   if (!redirect_uris.length || !redirect_uris.every(redirectAllowed)) {
@@ -100,7 +123,33 @@ export function registerClient(body = {}) {
     err.status = 400;
     throw err;
   }
-  const client_id = body.client_id || `nocturn-${newToken().slice(0, 16)}`;
+  const requested = String(body.client_id || "").trim();
+  if (requested) {
+    const existing = clients.get(requested);
+    if (existing) {
+      // Re-registering an id must never rewrite where that client's codes go —
+      // otherwise anyone who learns a client_id can redirect its next grant.
+      const same = existing.redirect_uris.length === redirect_uris.length
+        && existing.redirect_uris.every((u, i) => u === redirect_uris[i]);
+      if (!same) {
+        const err = new Error("client_id already registered with different redirect_uris");
+        err.status = 409;
+        throw err;
+      }
+      return {
+        client_id: existing.client_id,
+        client_name: existing.client_name,
+        redirect_uris: existing.redirect_uris,
+        token_endpoint_auth_method: "none",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+      };
+    }
+  }
+  let client_id = requested;
+  while (!client_id || clients.has(client_id)) {
+    client_id = `nocturn-${newToken().slice(0, 16)}`;
+  }
   const row = {
     client_id,
     redirect_uris,
@@ -108,6 +157,12 @@ export function registerClient(body = {}) {
     client_name: String(body.client_name || "Nocturn MCP client").slice(0, 80),
   };
   clients.set(client_id, row);
+  // Drop oldest registrations once the table is full (Map keeps insert order).
+  while (clients.size > MAX_CLIENTS) {
+    const oldest = clients.keys().next().value;
+    if (oldest === undefined || oldest === client_id) break;
+    clients.delete(oldest);
+  }
   return {
     client_id,
     client_name: row.client_name,
@@ -164,6 +219,14 @@ export function beginAuthorize(query) {
     throw err;
   }
 
+  // A pending consent page is just a token; bound them so a client hammering
+  // /authorize cannot grow this map without limit between sweeps.
+  if (authRequests.size >= MAX_PENDING_AUTH) {
+    const err = new Error("too many pending authorizations");
+    err.status = 429;
+    throw err;
+  }
+
   const rid = newToken();
   authRequests.set(rid, {
     client_id,
@@ -177,12 +240,33 @@ export function beginAuthorize(query) {
   return rid;
 }
 
+/**
+ * Where the grant is handed back to. Local clients (loopback / app schemes)
+ * need no explanation; a remote host is worth showing the human before they
+ * click, since the consent POST is the only thing standing between a crafted
+ * /authorize link and someone else's client receiving the code.
+ */
+function redirectHostNote(uri) {
+  let u;
+  try {
+    u = new URL(uri);
+  } catch {
+    return "";
+  }
+  if (u.protocol !== "https:") return "";
+  if (u.hostname === "127.0.0.1" || u.hostname === "localhost") return "";
+  const host = u.host.replace(/[<>&"']/g, "");
+  return `<p style="opacity:.6;font-size:.78rem;line-height:1.5;margin:0 0 1rem">授权结果将交回 <b style="font-weight:600">${host}</b></p>`;
+}
+
 export function authorizePageHtml(rid, error = "") {
   const req = authRequests.get(rid);
   if (!req || req.exp <= Date.now()) {
+    // Also the path for a rate-limited GET (no rid): keep the caller's message.
+    const line = error ? String(error) : "请回到 Cursor / Claude 重新连接。";
     return `<!doctype html><meta charset="utf-8"><title>Nocturn</title>
 <body style="font-family:system-ui;background:#0c0a0e;color:#f4efe8;padding:2rem">
-<h1>夜台通行证已过期</h1><p>请回到 Cursor / Claude 重新连接。</p></body>`;
+<h1>${error ? "慢一点" : "夜台通行证已过期"}</h1><p>${line}</p></body>`;
   }
   return `<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -192,6 +276,7 @@ export function authorizePageHtml(rid, error = "") {
     <p style="letter-spacing:.18em;font-size:.7rem;opacity:.6;margin:0 0 .5rem">NOCTURN · ANONYMOUS</p>
     <h1 style="font-size:1.35rem;margin:0 0 .75rem">匿名进入听众席</h1>
     <p style="opacity:.78;line-height:1.5;margin:0 0 1.25rem">不注册、不留账号。点一次就领一个夜台听众名；下线或很久没连，再授权一次即可。</p>
+    ${redirectHostNote(req.redirect_uri)}
     ${error ? `<p style="color:#ff8e8e">${error}</p>` : ""}
     <input type="hidden" name="rid" value="${rid}">
     <button type="submit" style="width:100%;padding:.85rem 1rem;border:0;border-radius:.75rem;background:#e8c4a8;color:#1a1014;font-weight:650;cursor:pointer">进入夜台</button>

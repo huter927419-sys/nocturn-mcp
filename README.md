@@ -97,6 +97,19 @@ curl -s -D- -X POST https://link23.online/mcp/ \
 | OAuth `access_token` | 浏览器点一次「进入夜台」后由客户端换得 | 该听众名：选 DJ、听歌、大厅聊天 |
 | OAuth `refresh_token` | 同上，本地保存 | 短时掉线后续期，名字不变 |
 
+### 限流
+
+每个 IP 都是滑动 60 秒窗口；超限返回 429，不会占用中继听众名额。
+
+| 端点 | 上限 / 分钟 | 说明 |
+|------|-------------|------|
+| `GET /authorize` | 20 | 打开授权页 |
+| `POST /authorize` | 12 | 与 `/session/start` 共用，真正建听众的一步 |
+| `POST /session/start` | 12 | 同上 |
+| `POST /register` | 10 | 动态客户端注册 |
+
+网关只认反向代理写的 `X-Real-IP`（缺失时取 `X-Forwarded-For` 的**最后**一段），所以 nginx 必须传 `X-Real-IP $remote_addr`——`deploy/nocturn-mcp.nginx.conf` 已包含。直接把网关暴露到公网会失去这一层保护。
+
 ## 环境变量
 
 见 [`.env.example`](.env.example)。

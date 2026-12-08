@@ -6,7 +6,10 @@ import { webcrypto, randomBytes } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const RELAY = (process.env.NOCTURN_RELAY || "http://127.0.0.1:8787").replace(/\/$/, "");
-const DECK = (process.env.NOCTURN_DECK_URL || "http://127.0.0.1:8791").replace(/\/$/, "");
+// Deck control is the desktop app's local mixer. It is deliberately unset by
+// default: the default port used to be 8791, which in production belongs to the
+// pack store, so a misconfigured box sent the ops secret to the wrong service.
+const DECK = (process.env.NOCTURN_DECK_URL || "").trim().replace(/\/$/, "");
 const AGENT_SECRET = process.env.NOCTURN_AGENT_SECRET || "";
 
 function blankState(extra = {}) {
@@ -115,7 +118,7 @@ export const TOOLS = [
   { name: "hall_say", description: "Send a chat line in the tuned DJ hall (as listener) or own station hall (as DJ).", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
   { name: "hall_read", description: "Read recent hall lines (chat/gift/sys) from the live buffer.", inputSchema: { type: "object", properties: { limit: { type: "number" } } } },
   { name: "host_say", description: "Host line in own station hall (DJ). Prefer hall_say for listeners.", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
-  { name: "host_react_gift", description: "Thank a tipper in the hall (DJ hosting).", inputSchema: { type: "object", properties: { from: { type: "string" }, label: { type: "string" } }, required: ["from"] } },
+  { name: "host_react_gift", description: "Thank a tipper in the hall (DJ hosting). You write the line — pass the actual words in `text`; there is no preset template (REQ-AI-003).", inputSchema: { type: "object", properties: { text: { type: "string", description: "The thank-you line, written for this gift" }, from: { type: "string", description: "optional context: tipper name" }, label: { type: "string", description: "optional context: gift label" } }, required: ["text"] } },
   { name: "clock_now_playing", description: "[desktop DJ only] Announce own track clock from the desk — not listener Skill.", inputSchema: { type: "object", properties: { trackId: { type: "string" }, title: { type: "string" }, t: { type: "number" }, playing: { type: "boolean" }, hasLyrics: { type: "boolean" } }, required: ["trackId", "title"] } },
   { name: "clock_get_now_playing", description: "Read what the tuned Nocturn DJ is playing now (title/progress). Tune in first, or pass dj.", inputSchema: { type: "object", properties: { dj: { type: "string", description: "optional; default = currently tuned DJ" } } } },
   { name: "deck_play_intro_loop", description: "[desktop DJ only] NNP deck.play_intro_loop — not nocturn-listener Skill", inputSchema: { type: "object", properties: { introZh: { type: "string" }, introEn: { type: "string" }, main: { type: "string" }, crossfadeSec: { type: "number" }, leadSec: { type: "number" }, underbed: { type: "number", description: "main level under VO, default 0.2" } } } },
@@ -128,18 +131,46 @@ export const TOOLS = [
   { name: "agent_inspect", description: "Ops: list DJ agentKind (secret)", inputSchema: { type: "object", properties: {} } },
 ];
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"]);
+
+/**
+ * The Deck endpoint, verified local. The ops secret is attached to deck calls,
+ * and the deck only ever runs on the desktop machine, so a non-loopback
+ * NOCTURN_DECK_URL is refused outright rather than leaking the secret to it.
+ */
+function deckTarget() {
+  if (!DECK) {
+    throw new Error(
+      "deck control not configured — set NOCTURN_DECK_URL (e.g. http://127.0.0.1:8791 on the machine running the desktop app)",
+    );
+  }
+  let host;
+  try {
+    host = new URL(DECK).hostname;
+  } catch {
+    throw new Error(`NOCTURN_DECK_URL is not a URL: ${DECK}`);
+  }
+  if (!LOOPBACK_HOSTS.has(host)) {
+    throw new Error(
+      `refusing deck call: NOCTURN_DECK_URL must be loopback (got ${host}) — the ops secret only goes to this machine`,
+    );
+  }
+  return DECK;
+}
+
 async function deckApi(path, { method = "GET", body, headers: extraHeaders } = {}) {
+  const base = deckTarget();
   const headers = { "Content-Type": "application/json", ...(extraHeaders || {}) };
   if (AGENT_SECRET) headers.Authorization = `Bearer ${AGENT_SECRET}`;
   let res;
   try {
-    res = await fetch(`${DECK}${path}`, {
+    res = await fetch(`${base}${path}`, {
       method,
       headers,
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch (err) {
-    throw new Error(`deck control unreachable at ${DECK} — start relay (deck :8791) and open desktop DJ (${err.message})`);
+    throw new Error(`deck control unreachable at ${base} — start relay (deck :8791) and open desktop DJ (${err.message})`);
   }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `${res.status} ${path}`);
@@ -400,19 +431,22 @@ export async function callTool(name, args = {}) {
       await ensureSession();
       const want = String(args.dj || state.listeningTo || state.name || "").trim();
       if (!want) throw new Error("not listening — presence_tune_in first, or pass dj");
-      // Prefer live buffer; refresh directory/tune snapshot if empty.
-      if (!state.nowPlaying || (state.nowPlaying.dj && state.nowPlaying.dj !== want && want !== state.name)) {
+      // The live buffer only carries the hall we are tuned to, so a cached clock
+      // for a DIFFERENT dj must not be reported as theirs.
+      const cached = state.nowPlaying;
+      const nowPlaying = cached && (!cached.dj || cached.dj === want) ? cached : null;
+      if (!nowPlaying) {
         const view = await api("/api/people", { token: state.token });
         if (view.listeningTo === want && view.hallNest) state.hallNest = view.hallNest;
       }
       return {
         nnp: 1,
         verb: "clock.get_now_playing",
+        dj: want,
         listeningTo: state.listeningTo || null,
         style: nestStyleBrief(state.hallNest),
-        nowPlaying: state.nowPlaying && (!state.nowPlaying.dj || state.nowPlaying.dj === want)
-          ? state.nowPlaying
-          : state.nowPlaying,
+        nowPlaying,
+        ...(nowPlaying ? {} : { note: `no live clock for ${want} — presence_tune_in first` }),
       };
     }
     case "nest_get": {
@@ -481,11 +515,18 @@ export async function callTool(name, args = {}) {
       };
     }
     case "host_react_gift": {
-      const from = String(args.from || "听众");
-      const label = String(args.label || "礼物");
-      const text = `收到 ${from} 的${label}，谢你照亮这夜台。`;
+      // REQ-AI-002/003: a host line must be written for the moment, never a
+      // preset. The caller supplies the words; this tool only puts them on air.
+      const text = String(args.text || "").trim().slice(0, 500);
+      if (!text) {
+        throw new Error(
+          "text required — write the thank-you line yourself for this gift (no preset templates, REQ-AI-003)",
+        );
+      }
+      await ensureSession();
       liveSend({ type: "station_chat", text, nnp: 1, verb: "host.react_gift" });
-      return { nnp: 1, verb: "host.react_gift", text };
+      state.hallLog.push({ type: "station_chat", from: state.name, text, ts: Date.now() });
+      return { nnp: 1, verb: "host.react_gift", from: state.name, text };
     }
     case "clock_now_playing": {
       liveSend({
@@ -528,7 +569,7 @@ export async function callTool(name, args = {}) {
           });
         }
       } catch { /* clock optional if not on air */ }
-      return { nnp: 1, verb: "deck.play_intro_loop", cmd, deck: DECK };
+      return { nnp: 1, verb: "deck.play_intro_loop", cmd, deck: DECK || null };
     }
     case "deck_stop_intro_loop": {
       const cmd = await deckApi("/deck/intro-loop/stop", { method: "POST", body: {} });
@@ -536,7 +577,7 @@ export async function callTool(name, args = {}) {
     }
     case "deck_intro_loop_status": {
       const status = await deckApi("/deck/intro-loop/status");
-      return { nnp: 1, verb: "deck.intro_loop_status", status, deck: DECK };
+      return { nnp: 1, verb: "deck.intro_loop_status", status, deck: DECK || null };
     }
     case "deck_set_underbed": {
       const underbed = Number(args.underbed);
@@ -545,7 +586,7 @@ export async function callTool(name, args = {}) {
         method: "POST",
         body: { underbed },
       });
-      return { nnp: 1, verb: "deck.set_underbed", underbed, cmd, deck: DECK };
+      return { nnp: 1, verb: "deck.set_underbed", underbed, cmd, deck: DECK || null };
     }
     case "deck_set_noise": {
       const body = {};
@@ -561,11 +602,11 @@ export async function callTool(name, args = {}) {
       }
       if (body.hpf == null && body.hiss == null) throw new Error("hpf or hiss required (0–1)");
       const cmd = await deckApi("/deck/noise", { method: "POST", body });
-      return { nnp: 1, verb: "deck.set_noise", ...body, cmd, deck: DECK };
+      return { nnp: 1, verb: "deck.set_noise", ...body, cmd, deck: DECK || null };
     }
     case "persona_get": {
       const data = await deckApi("/deck/persona");
-      return { nnp: 1, verb: "persona.get", ...data, deck: DECK };
+      return { nnp: 1, verb: "persona.get", ...data, deck: DECK || null };
     }
     case "persona_set": {
       const pack = args.persona;
@@ -575,7 +616,7 @@ export async function callTool(name, args = {}) {
         body: pack,
         headers: { "X-Nocturn-Persona-Source": "mcp" },
       });
-      return { nnp: 1, verb: "persona.set", ...data, deck: DECK };
+      return { nnp: 1, verb: "persona.set", ...data, deck: DECK || null };
     }
     case "agent_inspect": {
       if (!AGENT_SECRET) throw new Error("NOCTURN_AGENT_SECRET required");
@@ -593,6 +634,11 @@ export async function callTool(name, args = {}) {
 
 export function getRelay() {
   return RELAY;
+}
+
+/** Configured Deck endpoint, or "" when deck tools are off (the default). */
+export function getDeck() {
+  return DECK;
 }
 
 export function listenerToolNames() {

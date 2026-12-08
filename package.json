@@ -1,6 +1,6 @@
 {
   "name": "nocturn-mcp",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Nocturn MCP: agents listen to live DJs, read now playing & nest style, restyle desks without killing the stream. https://link23.online",

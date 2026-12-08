@@ -16,15 +16,21 @@ function fail(id, code, message) {
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }) + "\n");
 }
 
+const MCP_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const MCP_LATEST = MCP_VERSIONS[0];
+
 async function handleMessage(msg) {
   if (!msg || msg.jsonrpc !== "2.0") return;
   const { id, method, params } = msg;
   try {
     if (method === "initialize") {
+      const asked = String(params?.protocolVersion || "").trim();
       reply(id, {
-        protocolVersion: "2024-11-05",
-        serverInfo: { name: "nocturn-nnp-mcp", version: "0.2.0" },
+        protocolVersion: MCP_VERSIONS.includes(asked) ? asked : MCP_LATEST,
+        serverInfo: { name: "nocturn-nnp-mcp", version: "0.4.0" },
         capabilities: { tools: {} },
+        instructions:
+          "Nocturn listener MCP. Use presence_join_listener → presence_list_djs → presence_tune_in.",
       });
       return;
     }
